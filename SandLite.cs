@@ -154,17 +154,70 @@ namespace SandLite
             return Environment.ExpandEnvironmentVariables(root);
         }
 
+        public static List<string> SteamLibraries()
+        {
+            var libs = new List<string>();
+            if (SteamDir == null) return libs;
+            libs.Add(SteamDir.TrimEnd('\\'));
+            var vdf = System.IO.Path.Combine(SteamDir, @"steamapps\libraryfolders.vdf");
+            try
+            {
+                if (File.Exists(vdf))
+                    foreach (Match m in Regex.Matches(File.ReadAllText(vdf), "\"path\"\\s+\"([^\"]+)\""))
+                        libs.Add(m.Groups[1].Value.Replace(@"\\", @"\").TrimEnd('\\'));
+            }
+            catch { }
+            return libs.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        // A Steam da caixa guarda cópias próprias dos appmanifest (e dos arquivos que ela
+        // mesma baixou). Quando a Steam normal atualiza um jogo, essas cópias ficam velhas
+        // e a Steam da caixa baixa a atualização de novo. Antes de abrir a caixa, apaga só
+        // as cópias de jogos que existem na Steam normal; assim a caixa enxerga o jogo já
+        // atualizado. Jogos instalados só dentro da caixa não são tocados.
+        public static int SyncSteamGames(string box)
+        {
+            if (SteamDir == null || Pids(box).Count > 0) return 0;
+            var root = BoxFolder(box);
+            var cleaned = 0;
+            foreach (var lib in SteamLibraries())
+            {
+                if (lib.Length < 3 || lib[1] != ':') continue;
+                var real = System.IO.Path.Combine(lib, "steamapps");
+                var copy = System.IO.Path.Combine(root, "drive", lib.Substring(0, 1), lib.Substring(3), "steamapps");
+                if (!Directory.Exists(copy)) continue;
+                try
+                {
+                    foreach (var m in Directory.GetFiles(copy, "appmanifest_*.acf"))
+                    {
+                        var realManifest = System.IO.Path.Combine(real, System.IO.Path.GetFileName(m));
+                        if (!File.Exists(realManifest)) continue;
+                        var id = Regex.Match(System.IO.Path.GetFileName(m), @"\d+").Value;
+                        var dir = Regex.Match(File.ReadAllText(realManifest), "\"installdir\"\\s+\"([^\"]+)\"").Groups[1].Value;
+                        File.Delete(m);
+                        foreach (var sub in new[] { dir == "" ? null : System.IO.Path.Combine("common", dir), System.IO.Path.Combine("downloading", id), System.IO.Path.Combine("shadercache", id) })
+                        {
+                            if (sub == null) continue;
+                            var d = System.IO.Path.Combine(copy, sub);
+                            if (Directory.Exists(d)) Directory.Delete(d, true);
+                        }
+                        cleaned++;
+                    }
+                    var vdf = System.IO.Path.Combine(copy, "libraryfolders.vdf");
+                    if (File.Exists(vdf)) File.Delete(vdf);
+                }
+                catch { }
+            }
+            return cleaned;
+        }
+
         public static List<Game> SteamGames()
         {
             var games = new List<Game>();
             if (SteamDir == null) return games;
-            var libs = new List<string> { SteamDir };
-            var vdf = System.IO.Path.Combine(SteamDir, @"steamapps\libraryfolders.vdf");
-            if (File.Exists(vdf))
-                foreach (Match m in Regex.Matches(File.ReadAllText(vdf), "\"path\"\\s+\"([^\"]+)\""))
-                    libs.Add(m.Groups[1].Value.Replace(@"\\", @"\"));
+            var libs = SteamLibraries();
             var seen = new HashSet<string>();
-            foreach (var lib in libs.Distinct(StringComparer.OrdinalIgnoreCase))
+            foreach (var lib in libs)
             {
                 var apps = System.IO.Path.Combine(lib, "steamapps");
                 if (!Directory.Exists(apps)) continue;
@@ -352,7 +405,7 @@ namespace SandLite
                 {
                     k.SetValue("DisplayName", "SandLite");
                     k.SetValue("DisplayIcon", exe);
-                    k.SetValue("DisplayVersion", "1.1");
+                    k.SetValue("DisplayVersion", "1.2");
                     k.SetValue("Publisher", "SandLite");
                     k.SetValue("InstallLocation", InstallDir);
                     k.SetValue("UninstallString", "\"" + exe + "\" --desinstalar");
@@ -399,7 +452,15 @@ namespace SandLite
             foreach (var lnk in new[] { DesktopLnk, MenuLnk }) try { File.Delete(lnk); } catch { }
             foreach (var dir in new[] { Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory) })
                 foreach (var lnk in Directory.GetFiles(dir, "*.lnk"))
-                    try { if (string.Equals((string)MainForm.Get(MainForm.ShellShortcut(lnk), "TargetPath"), startExe, StringComparison.OrdinalIgnoreCase)) File.Delete(lnk); } catch { }
+                    try
+                    {
+                        var sc = MainForm.ShellShortcut(lnk);
+                        var target = (string)MainForm.Get(sc, "TargetPath");
+                        var isGame = string.Equals(target, startExe, StringComparison.OrdinalIgnoreCase)
+                            || (string.Equals(target, Path.Combine(InstallDir, "SandLite.exe"), StringComparison.OrdinalIgnoreCase) && ((string)MainForm.Get(sc, "Arguments") ?? "").StartsWith("--abrir"));
+                        if (isGame) File.Delete(lnk);
+                    }
+                    catch { }
 
             try { Registry.LocalMachine.DeleteSubKeyTree(UninstallKey, false); } catch { }
             if (data.Checked)
@@ -558,6 +619,7 @@ namespace SandLite
             Load += delegate { main.SplitterDistance = 210; right.SplitterDistance = (int)(right.Height * 0.58); };
 
             if (Engine.IsOurs()) Sbie.EnsureMicrophone();
+            if (Sbie.StartExe != null) { foreach (var b in Sbie.Boxes()) Sbie.SyncSteamGames(b); FixOldShortcuts(); }
             LoadFavs();
             LoadBoxes();
 
@@ -885,6 +947,7 @@ namespace SandLite
             if (Sbie.StartExe == null) return;
             try
             {
+                Sbie.SyncSteamGames(f.Box);
                 Sbie.Run(Sbie.LaunchArgs(f.Box, f.Path, f.Args), false);
                 Status("Abrindo " + f.Name + " na caixa " + f.Box + "...");
             }
@@ -909,8 +972,17 @@ namespace SandLite
             try
             {
                 var sc = ShellShortcut(lnk);
-                Set(sc, "TargetPath", Sbie.StartExe);
-                Set(sc, "Arguments", Sbie.LaunchArgs(f.Box, f.Path, f.Args));
+                // instalado: o atalho passa pelo SandLite, que acerta os jogos da Steam antes de abrir
+                if (Setup.IsInstalled())
+                {
+                    Set(sc, "TargetPath", Application.ExecutablePath);
+                    Set(sc, "Arguments", "--abrir " + Sbie.LaunchArgs(f.Box, f.Path, f.Args));
+                }
+                else
+                {
+                    Set(sc, "TargetPath", Sbie.StartExe);
+                    Set(sc, "Arguments", Sbie.LaunchArgs(f.Box, f.Path, f.Args));
+                }
                 Set(sc, "WorkingDirectory", Path.GetDirectoryName(f.Path));
                 Set(sc, "IconLocation", (string.IsNullOrEmpty(f.Icon) ? f.Path : f.Icon) + ",0");
                 Set(sc, "Description", "Abre " + f.Name + " isolado na caixa " + f.Box);
@@ -918,6 +990,31 @@ namespace SandLite
                 Status("Atalho criado na área de trabalho: " + safe);
             }
             catch (Exception ex) { MessageBox.Show(this, "Não consegui criar o atalho: " + ex.Message, Text); }
+        }
+
+        // atalhos criados por versões anteriores apontavam direto para o Start.exe
+        static void FixOldShortcuts()
+        {
+            if (!Setup.IsInstalled()) return;
+            foreach (var dir in new[] { Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory) })
+            {
+                string[] files;
+                try { files = Directory.GetFiles(dir, "*.lnk"); } catch { continue; }
+                foreach (var lnk in files)
+                {
+                    try
+                    {
+                        var sc = ShellShortcut(lnk);
+                        var target = (string)Get(sc, "TargetPath");
+                        var args = (string)Get(sc, "Arguments") ?? "";
+                        if (!string.Equals(target, Sbie.StartExe, StringComparison.OrdinalIgnoreCase) || !args.StartsWith("/box:")) continue;
+                        Set(sc, "TargetPath", Application.ExecutablePath);
+                        Set(sc, "Arguments", "--abrir " + args);
+                        sc.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+                    }
+                    catch { }
+                }
+            }
         }
 
         // ---------- bandeja ----------
@@ -962,7 +1059,7 @@ namespace SandLite
             var pic = new PictureBox { Left = 16, Top = 16, Width = 64, Height = 64, SizeMode = PictureBoxSizeMode.Zoom };
             try { pic.Image = new Icon(Icon, 64, 64).ToBitmap(); } catch { }
             f.Controls.Add(pic);
-            f.Controls.Add(new Label { Text = "SandLite 1.1", Left = 96, Top = 18, AutoSize = true, Font = new Font("Segoe UI", 14f, FontStyle.Bold) });
+            f.Controls.Add(new Label { Text = "SandLite 1.2", Left = 96, Top = 18, AutoSize = true, Font = new Font("Segoe UI", 14f, FontStyle.Bold) });
             f.Controls.Add(new Label { Text = "Criado por Fabricio Riz", Left = 98, Top = 52, AutoSize = true });
             f.Controls.Add(new Label
             {
@@ -1029,6 +1126,18 @@ namespace SandLite
         {
             if (args.Length > 0 && args[0] == "--instalar-motor") { Environment.Exit(Engine.Install()); return; }
             if (args.Length > 0 && args[0] == "--remover-motor") { Environment.Exit(Engine.Remove()); return; }
+            if (args.Length > 0 && args[0] == "--abrir")
+            {
+                // atalho da área de trabalho: acerta os jogos da Steam da caixa e abre, sem janela
+                var cl = Environment.CommandLine;
+                var rest = cl.Substring(cl.IndexOf("--abrir", StringComparison.Ordinal) + 7).Trim();
+                Sbie.Find();
+                if (Sbie.StartExe == null) { MessageBox.Show("O motor de isolamento não está instalado. Abra o SandLite.", "SandLite"); return; }
+                var box = Regex.Match(rest, @"/box:(\S+)").Groups[1].Value;
+                if (box != "") Sbie.SyncSteamGames(box);
+                Sbie.Run(rest, false);
+                return;
+            }
             if (args.Length > 0 && args[0] == "--pos-instalar") { Environment.Exit(Setup.PostInstall(!args.Contains("--sem-atalho"))); return; }
             if (args.Length > 0 && args[0] == "--desinstalar") { Application.EnableVisualStyles(); Environment.Exit(Setup.Uninstall()); return; }
             bool first;
