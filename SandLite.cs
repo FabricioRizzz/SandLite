@@ -273,14 +273,17 @@ namespace SandLite
         public static bool PackageAvailable() { return File.Exists(Path.Combine(Package, "SbieDrv.sys")); }
         public static bool IsOurs() { return Sbie.Dir != null && string.Equals(Sbie.Dir.TrimEnd('\\'), Target, StringComparison.OrdinalIgnoreCase); }
 
-        static void Log(string s)
+        public static void Log(string s)
         {
             try { Directory.CreateDirectory(Path.GetDirectoryName(LogFile)); File.AppendAllText(LogFile, DateTime.Now.ToString("s") + "  " + s + "\r\n"); } catch { }
         }
 
         static int Kmd(string args)
         {
-            var p = Process.Start(new ProcessStartInfo(Path.Combine(Target, "KmdUtil.exe"), args) { UseShellExecute = false, CreateNoWindow = true });
+            // se os arquivos do motor sumiram do destino, usa o KmdUtil do pacote
+            var exe = Path.Combine(Target, "KmdUtil.exe");
+            if (!File.Exists(exe)) exe = Path.Combine(Package, "KmdUtil.exe");
+            var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true });
             p.WaitForExit(30000);
             Log("KmdUtil " + args + "  -> " + p.ExitCode);
             return p.ExitCode;
@@ -291,12 +294,46 @@ namespace SandLite
             return Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\" + name, "ImagePath", null) != null;
         }
 
+        // pasta para onde o serviço aponta (ImagePath pode vir com \??\ e aspas)
+        static string ServiceDir(string name)
+        {
+            var img = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\" + name, "ImagePath", null) as string;
+            if (string.IsNullOrEmpty(img)) return null;
+            img = Environment.ExpandEnvironmentVariables(img.Replace(@"\??\", "")).Trim();
+            if (img.StartsWith("\"")) { var end = img.IndexOf('"', 1); img = end > 0 ? img.Substring(1, end - 1) : img.Trim('"'); }
+            try { return Path.GetDirectoryName(img); } catch { return null; }
+        }
+
         public static int Install()
         {
             try
             {
                 Log("Instalando motor em " + Target);
-                if (ServiceExists("SbieSvc") || ServiceExists("SbieDrv")) { Log("Já existe um motor instalado; nada a fazer."); return 0; }
+                if (ServiceExists("SbieSvc") || ServiceExists("SbieDrv"))
+                {
+                    var dir = ServiceDir("SbieDrv") ?? ServiceDir("SbieSvc");
+                    Log("Já existe um motor registrado, apontando para: " + (dir ?? "(desconhecido)"));
+                    if (dir != null && File.Exists(Path.Combine(dir, "Start.exe"))) { Log("Arquivos do motor presentes; nada a fazer."); return 0; }
+                    if (dir == null || !string.Equals(dir.TrimEnd('\\'), Target, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log("O motor registrado aponta para outra pasta e não tem Start.exe lá. Remova o Sandboxie/motor antigo e instale de novo.");
+                        return 8;
+                    }
+                    if (!PackageAvailable()) { Log("Os arquivos do motor sumiram de " + Target + " e a pasta motor não foi encontrada: " + Package); return 3; }
+
+                    // serviço registrado de uma instalação anterior, mas sem os arquivos: remove o registro e instala de novo
+                    Log("Os arquivos do motor sumiram de " + Target + "; removendo o registro antigo para reinstalar.");
+                    Kmd("stop SbieSvc");
+                    Kmd("stop SbieDrv");
+                    Kmd("delete SbieSvc");
+                    Kmd("delete SbieDrv");
+                    if (ServiceExists("SbieSvc") || ServiceExists("SbieDrv"))
+                    {
+                        Log("O registro antigo do motor só sai depois de reiniciar. Reinicie o PC e instale de novo.");
+                        return 7;
+                    }
+                    Log("Registro antigo removido; seguindo com a instalação.");
+                }
                 if (!PackageAvailable()) { Log("Pasta motor não encontrada: " + Package); return 3; }
 
                 // instalado pelo instalador: os arquivos já estão no lugar certo
@@ -396,6 +433,12 @@ namespace SandLite
         {
             var code = Engine.Install();
             if (code != 0) return code;
+            Sbie.Find();
+            if (Sbie.StartExe == null)
+            {
+                Engine.Log("Motor instalado, mas o Start.exe não foi encontrado em " + Engine.Target + ".");
+                return 9;
+            }
             var exe = Path.Combine(InstallDir, "SandLite.exe");
             try
             {
@@ -1080,6 +1123,11 @@ namespace SandLite
 
         void OfferEngineInstall()
         {
+            if (!Engine.PackageAvailable() && Setup.IsInstalled())
+            {
+                MessageBox.Show(this, "Os arquivos do motor de isolamento sumiram de:\n" + Engine.Target + "\n\nProvavelmente o antivírus apagou (veja o Histórico de proteção do Windows Defender).\n\nReinicie o PC e rode o SandLite-Instalador.exe de novo.\n\nLog: " + Engine.LogFile, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             if (!Engine.PackageAvailable())
             {
                 MessageBox.Show(this, "O motor de isolamento não está instalado e a pasta \"motor\" não está ao lado do SandLite.exe.\n\nCopie a pasta completa do SandLite e abra de novo.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);

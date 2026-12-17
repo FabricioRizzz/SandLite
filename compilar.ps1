@@ -24,6 +24,6 @@ Get-ChildItem motor -Recurse -File | ForEach-Object {
     $rel = $_.FullName.Substring((Resolve-Path motor).Path.Length + 1).Replace('\', '/')
     $res += Gz $_.FullName "Motor/$rel"
 }
-& $csc /nologo /codepage:65001 /target:winexe /optimize+ /win32icon:caixa.ico /win32manifest:instalador.manifest /out:saida\SandLite-Instalador.exe @res Instalador.cs
+& $csc /nologo /codepage:65001 /target:winexe /optimize+ /win32icon:caixa.ico /win32manifest:instalador.manifest /reference:System.ServiceProcess.dll /out:saida\SandLite-Instalador.exe @res Instalador.cs
 if ($LASTEXITCODE) { throw "falha ao compilar o instalador" }
 "OK: saida\SandLite-Instalador.exe ({0:N1} MB)" -f ((Get-Item saida\SandLite-Instalador.exe).Length / 1MB)
